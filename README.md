@@ -1,5 +1,7 @@
 # edgehist
 
+## 如果不希望找不到半年前看过的某个页面，请尝试本地持久化存储你的浏览器历史记录
+
 `edgehist` is a local-first command-line tool for archiving and searching Microsoft Edge browsing history on Windows.
 
 Microsoft Edge may only keep a limited recent history window. `edgehist` copies Edge's active `History` SQLite database to a temporary location, imports the data into a separate archive database, and lets you search that archive later from the terminal.
