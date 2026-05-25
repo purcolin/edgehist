@@ -1,128 +1,226 @@
 # edgehist
 
-`edgehist` 是一个本地 Microsoft Edge 历史记录归档与检索 CLI。它会把 Edge 当前仍保存的 `History` SQLite 文件复制到临时目录解析，再增量写入自己的本地 SQLite 数据库，避免 Edge 只保留近三个月历史导致旧记录丢失。
+`edgehist` is a local-first command-line tool for archiving and searching Microsoft Edge browsing history on Windows.
 
-默认归档数据库：
+Microsoft Edge may only keep a limited recent history window. `edgehist` copies Edge's active `History` SQLite database to a temporary location, imports the data into a separate archive database, and lets you search that archive later from the terminal.
 
-```text
-%LOCALAPPDATA%\EdgeHistoryArchive\edge_archive.db
-```
+The tool is designed to stay local:
 
-## 安装
+- no server process
+- no cloud sync
+- no telemetry
+- no writes to Edge's own `History` file
+- no storage of the real Windows user-profile path in the archive database
 
-在本目录运行：
+## Features
+
+- Incrementally archive Edge history from `Default` and `Profile *` profiles.
+- Store browser visits, search terms, and download records.
+- Search titles, URLs, domains, search terms, and download paths with SQLite FTS5.
+- Filter by record type, date range, domain, and result limit.
+- Open archived URLs or reveal downloaded files from result IDs.
+- Install, inspect, and remove a Windows scheduled task for periodic imports.
+- Use a plain SQLite database that can be backed up with normal file-copy tools.
+
+## Install
+
+Requirements:
+
+- Windows
+- Python 3.11 or newer
+- Microsoft Edge
+
+Install from the project directory:
 
 ```powershell
 python -m pip install -e .
 ```
 
-安装后可以直接使用：
+Check the CLI:
 
 ```powershell
 edgehist --version
 ```
 
-不安装时也可以用：
+You can also run without installing the console entry point:
 
 ```powershell
 python -m edgehist --version
 ```
 
-## 首次导入
+## Quick Start
+
+Import the currently available Edge history:
 
 ```powershell
 edgehist ingest
 ```
 
-工具会自动发现：
-
-```text
-%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\History
-%LOCALAPPDATA%\Microsoft\Edge\User Data\Profile *\History
-```
-
-Edge 正在运行时也可以导入，因为工具会先复制历史库，再读取复制件。归档数据库不会保存你的真实 Windows 用户目录路径。
-
-## 检索
-
-全文检索标题、URL、搜索词和下载路径：
-
-```powershell
-edgehist search "知识图谱"
-edgehist search "openai" --since 2026-05-01
-edgehist search "github" --type history --domain github.com --limit 30
-```
-
-查看最近访问：
-
-```powershell
-edgehist recent --days 7
-```
-
-按域名查看：
-
-```powershell
-edgehist domain github.com --limit 50
-```
-
-查看下载记录：
-
-```powershell
-edgehist downloads
-```
-
-查看统计：
+Show archive statistics:
 
 ```powershell
 edgehist stats
 ```
 
-打开结果：
+Search everything:
+
+```powershell
+edgehist search "keyword"
+```
+
+Search only history visits from a domain:
+
+```powershell
+edgehist search "docs" --type history --domain example.com --limit 30
+```
+
+Show recent visits:
+
+```powershell
+edgehist recent --days 7
+```
+
+Show downloads:
+
+```powershell
+edgehist downloads --limit 20
+```
+
+Open a result from CLI output:
 
 ```powershell
 edgehist open H12
 edgehist open D3
 ```
 
-`H` 表示浏览历史，`S` 表示搜索词，`D` 表示下载记录。
+Result ID prefixes:
 
-## 定时任务
+- `H`: history page or visit
+- `S`: search term
+- `D`: download record
 
-先查看将要执行的任务计划命令：
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `edgehist ingest` | Import Edge history into the archive database. |
+| `edgehist search <query>` | Full-text search across history, search terms, and downloads. |
+| `edgehist recent` | Show recent archived visits. |
+| `edgehist domain <domain>` | Show archived visits for a domain. |
+| `edgehist downloads` | Show archived download records. |
+| `edgehist stats` | Show archive counts and time range. |
+| `edgehist open <id>` | Open a URL or reveal a downloaded file. |
+| `edgehist schedule install` | Create a daily Windows scheduled import task. |
+| `edgehist schedule status` | Show the scheduled task status. |
+| `edgehist schedule remove` | Delete the scheduled task. |
+
+## Search Options
+
+`edgehist search` supports:
+
+```powershell
+edgehist search "keyword" `
+  --type all `
+  --since 2026-01-01 `
+  --until 2026-12-31 `
+  --domain example.com `
+  --limit 50
+```
+
+Supported `--type` values:
+
+- `all`
+- `history`
+- `search`
+- `download`
+
+Dates use local `YYYY-MM-DD` input and are converted to UTC internally.
+
+## Scheduled Import
+
+Preview the Windows task command without changing the system:
 
 ```powershell
 edgehist schedule install --time 02:00 --dry-run
 ```
 
-确认后安装每天凌晨 2 点自动导入：
+Install a daily import task:
 
 ```powershell
 edgehist schedule install --time 02:00
 ```
 
-查看任务：
+Inspect the task:
 
 ```powershell
 edgehist schedule status
 ```
 
-删除任务：
+Remove it:
 
 ```powershell
 edgehist schedule remove
 ```
 
-## 自定义数据库路径
+The scheduled task runs:
 
-所有命令都支持 `--db`：
+```powershell
+python -m edgehist ingest
+```
+
+## Data Location
+
+By default, the archive database is stored under:
+
+```text
+%LOCALAPPDATA%\EdgeHistoryArchive\edge_archive.db
+```
+
+Override it with `--db` on any command:
 
 ```powershell
 edgehist ingest --db D:\edge_archive\edge_archive.db
-edgehist search "openai" --db D:\edge_archive\edge_archive.db
+edgehist search "keyword" --db D:\edge_archive\edge_archive.db
 ```
 
-## 注意
+Edge source profiles are discovered from:
 
-- 只能归档 Edge 当前还没有删除的历史记录，已经被 Edge 清掉的旧记录无法恢复。
-- 下载记录会保存本地文件路径。
-- 第一版不加密数据库，建议把数据库保存在当前 Windows 用户自己的目录下。
+```text
+%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\History
+%LOCALAPPDATA%\Microsoft\Edge\User Data\Profile *\History
+```
+
+The source database is copied to a temporary file before parsing, so imports can run while Edge is open.
+
+## Privacy Notes
+
+The archive database may contain sensitive browsing data:
+
+- visited URLs
+- page titles
+- search terms
+- download paths
+- source URLs for downloads
+
+Keep the database in a private user directory and do not commit it to Git. The repository `.gitignore` excludes common generated artifacts and local data directories.
+
+`edgehist` intentionally avoids storing the real source `History` file path in the archive database. It records profile names such as `Default`, but not the full Windows user directory.
+
+## Development
+
+Run tests with the standard library test runner:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+The tests create temporary SQLite fixtures and do not read the real Edge history database.
+
+## Limitations
+
+- Only Microsoft Edge on Windows is supported.
+- Already deleted Edge history cannot be recovered.
+- InPrivate browsing history is not available.
+- The archive database is not encrypted.
+- Download records can include local file paths.
+
