@@ -30,7 +30,13 @@ Requirements:
 - Python 3.11 or newer
 - Microsoft Edge
 
-Install from the project directory:
+Install from PyPI after the package is published:
+
+```powershell
+python -m pip install edgehist
+```
+
+Install from a local checkout for development:
 
 ```powershell
 python -m pip install -e .
@@ -208,6 +214,12 @@ Keep the database in a private user directory and do not commit it to Git. The r
 
 ## Development
 
+Install development tools:
+
+```powershell
+python -m pip install -e ".[dev]"
+```
+
 Run tests with the standard library test runner:
 
 ```powershell
@@ -216,6 +228,13 @@ python -m unittest discover -s tests -v
 
 The tests create temporary SQLite fixtures and do not read the real Edge history database.
 
+Build release artifacts:
+
+```powershell
+python -m build
+python -m twine check dist/*
+```
+
 ## Limitations
 
 - Only Microsoft Edge on Windows is supported.
@@ -223,4 +242,3 @@ The tests create temporary SQLite fixtures and do not read the real Edge history
 - InPrivate browsing history is not available.
 - The archive database is not encrypted.
 - Download records can include local file paths.
-
