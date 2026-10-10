@@ -12,7 +12,7 @@ The tool is designed to stay local:
 - no cloud sync
 - no telemetry
 - no writes to Edge's own `History` file
-- no storage of the real Windows user-profile path in the archive database
+- source paths are stored for import auditability; keep the archive database private
 
 ## Features
 
@@ -21,6 +21,7 @@ The tool is designed to stay local:
 - Search titles, URLs, domains, search terms, and download paths with SQLite FTS5.
 - Filter by record type, date range, domain, and result limit.
 - Open archived URLs or reveal downloaded files from result IDs.
+- Open a local read-only web interface for browsing, searching, and opening archived records.
 - Install, inspect, and remove a Windows scheduled task for periodic imports.
 - Use a plain SQLite database that can be backed up with normal file-copy tools.
 
@@ -64,6 +65,14 @@ Import the currently available Edge history:
 edgehist ingest
 ```
 
+`ingest` shows staged progress for the SQLite snapshot and for importing pages, visits, search terms, and downloads. If Edge temporarily keeps its history database locked, the snapshot stage will say that it is waiting for the Edge lock. By default, a snapshot that makes no progress for 60 seconds fails cleanly instead of hanging; adjust this with:
+
+```powershell
+edgehist ingest --snapshot-timeout 120
+```
+
+For logs or scheduled jobs, dynamic progress output can be disabled with `edgehist ingest --no-progress`.
+
 Show archive statistics:
 
 ```powershell
@@ -94,6 +103,14 @@ Show downloads:
 edgehist downloads --limit 20
 ```
 
+Open the local web interface:
+
+```powershell
+edgehist web
+```
+
+It binds to `127.0.0.1:8765` by default. Use `--db`, `--port`, or `--no-browser` to customize it.
+
 Open a result from CLI output:
 
 ```powershell
@@ -121,6 +138,7 @@ Result ID prefixes:
 | `edgehist schedule install` | Create a daily Windows scheduled import task. |
 | `edgehist schedule status` | Show the scheduled task status. |
 | `edgehist schedule remove` | Delete the scheduled task. |
+| `edgehist web` | Start the local archive browser. |
 
 ## Search Options
 
@@ -198,7 +216,7 @@ Edge source profiles are discovered from:
 %LOCALAPPDATA%\Microsoft\Edge\User Data\Profile *\History
 ```
 
-The source database is copied to a temporary file before parsing, so imports can run while Edge is open.
+The source database is copied with the SQLite backup API before parsing, so imports can use a consistent snapshot while Edge is open.
 
 ## Privacy Notes
 
@@ -212,7 +230,7 @@ The archive database may contain sensitive browsing data:
 
 Keep the database in a private user directory and do not commit it to Git. The repository `.gitignore` excludes common generated artifacts and local data directories.
 
-`edgehist` intentionally avoids storing the real source `History` file path in the archive database. It records profile names such as `Default`, but not the full Windows user directory.
+The archive records the source `History` path in `profiles` and `imports` so failed or partial imports can be audited. Keep the database in a private user directory.
 
 ## Development
 

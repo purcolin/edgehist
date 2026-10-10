@@ -1,15 +1,22 @@
 from __future__ import annotations
 
-import shutil
 import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from time import monotonic
+from typing import Callable, Iterator
 
 from .timeconv import chromium_us_to_iso_utc
 from .urlutil import domain_from_url, normalize_url
+
+
+SnapshotProgressCallback = Callable[[int, int, int], None]
+
+
+class SnapshotTimeoutError(TimeoutError):
+    """Raised when Edge keeps the history database locked without progress."""
 
 
 @dataclass(frozen=True)
@@ -43,12 +50,47 @@ def discover_profiles(user_data_dir: Path | None = None) -> list[EdgeProfile]:
 
 
 @contextmanager
-def copied_history(path: Path) -> Iterator[Path]:
+def copied_history(
+    path: Path,
+    *,
+    timeout_seconds: float = 60,
+    progress: SnapshotProgressCallback | None = None,
+) -> Iterator[Path]:
+    """Create a consistent SQLite snapshot, including an active WAL.
+
+    SQLite reports BUSY or LOCKED while another process holds the source. The
+    backup progress callback lets us expose page-level progress and abort after
+    a continuous period with no copied pages.
+    """
     tmp = Path(tempfile.gettempdir()) / f"edge_history_{next(tempfile._get_candidate_names())}.sqlite"
-    shutil.copy2(path, tmp)
+    source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    destination = sqlite3.connect(tmp)
+    started = monotonic()
+    last_progress_at = started
+    last_remaining: int | None = None
+
+    def backup_progress(status: int, remaining: int, total: int) -> None:
+        nonlocal last_progress_at, last_remaining
+        now = monotonic()
+        if remaining != last_remaining:
+            last_progress_at = now
+            last_remaining = remaining
+        if status in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and now - last_progress_at > timeout_seconds:
+            raise SnapshotTimeoutError(
+                f"Edge kept {path.name} locked for more than {timeout_seconds:g}s without snapshot progress; "
+                "close Edge or increase --snapshot-timeout"
+            )
+        if progress:
+            progress(status, max(total - remaining, 0), max(total, 1))
+
     try:
+        source.execute(f"PRAGMA busy_timeout = {max(int(timeout_seconds * 1000), 1)}")
+        source.backup(destination, pages=1024, progress=backup_progress, sleep=0.25)
+        destination.commit()
         yield tmp
     finally:
+        destination.close()
+        source.close()
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
@@ -77,6 +119,9 @@ def table_columns(con: sqlite3.Connection, table: str) -> set[str]:
 
 def read_history_copy(path: Path) -> dict[str, list[dict]]:
     with closing(_connect(path)) as con:
+        integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise sqlite3.DatabaseError(f"history integrity check failed: {integrity}")
         return {
             "pages": _read_pages(con),
             "visits": _read_visits(con),
@@ -88,27 +133,30 @@ def read_history_copy(path: Path) -> dict[str, list[dict]]:
 def _read_pages(con: sqlite3.Connection) -> list[dict]:
     if not table_exists(con, "urls"):
         return []
-    rows = con.execute(
-        """
-        SELECT id, url, title, visit_count, typed_count, last_visit_time, hidden
-        FROM urls
-        """
-    ).fetchall()
+    cols = table_columns(con, "urls")
+    required = {"id", "url"}
+    if not required.issubset(cols):
+        raise sqlite3.DatabaseError("urls table is missing id or url")
+    selected = ["id", "url"] + [
+        col for col in ["title", "visit_count", "typed_count", "last_visit_time", "hidden"] if col in cols
+    ]
+    rows = con.execute(f"SELECT {', '.join(selected)} FROM urls").fetchall()
     pages = []
     for row in rows:
-        url = row["url"] or ""
+        get = lambda key, default=None: row[key] if key in row.keys() else default
+        url = get("url") or ""
         pages.append(
             {
                 "edge_url_id": row["id"],
                 "url": url,
                 "normalized_url": normalize_url(url),
-                "title": row["title"] or "",
+                "title": get("title") or "",
                 "domain": domain_from_url(url),
-                "visit_count": row["visit_count"] or 0,
-                "typed_count": row["typed_count"] or 0,
-                "last_visit_time_raw": row["last_visit_time"],
-                "last_visit_time_utc": chromium_us_to_iso_utc(row["last_visit_time"]),
-                "hidden": row["hidden"] or 0,
+                "visit_count": get("visit_count") or 0,
+                "typed_count": get("typed_count") or 0,
+                "last_visit_time_raw": get("last_visit_time"),
+                "last_visit_time_utc": chromium_us_to_iso_utc(get("last_visit_time")),
+                "hidden": get("hidden") or 0,
             }
         )
     return pages
@@ -124,8 +172,13 @@ def _read_visits(con: sqlite3.Connection) -> list[dict]:
         "transition",
         "visit_duration",
     ]
-    selected = ["id", "url", "visit_time"] + [col for col in optional if col in cols]
-    rows = con.execute(f"SELECT {', '.join(selected)} FROM visits").fetchall()
+    required = {"id", "url", "visit_time"}
+    if not required.issubset(cols):
+        raise sqlite3.DatabaseError("visits table is missing id, url, or visit_time")
+    selected = ["v.id", "v.url", "v.visit_time"] + [f"v.{col}" for col in optional if col in cols]
+    rows = con.execute(
+        f"SELECT {', '.join(selected)}, u.url AS page_url, u.title AS page_title FROM visits v LEFT JOIN urls u ON u.id=v.url"
+    ).fetchall()
     visits = []
     for row in rows:
         visits.append(
@@ -140,6 +193,9 @@ def _read_visits(con: sqlite3.Connection) -> list[dict]:
                 else None,
                 "transition": row["transition"] if "transition" in row.keys() else 0,
                 "visit_duration": row["visit_duration"] if "visit_duration" in row.keys() else None,
+                "url": row["page_url"] or "",
+                "title": row["page_title"] or "",
+                "domain": domain_from_url(row["page_url"] or ""),
             }
         )
     return visits
@@ -148,9 +204,14 @@ def _read_visits(con: sqlite3.Connection) -> list[dict]:
 def _read_search_terms(con: sqlite3.Connection) -> list[dict]:
     if not table_exists(con, "keyword_search_terms"):
         return []
+    cols = table_columns(con, "keyword_search_terms")
+    if not {"url_id", "term"}.issubset(cols):
+        raise sqlite3.DatabaseError("keyword_search_terms table is missing url_id or term")
+    keyword_id = "k.keyword_id" if "keyword_id" in cols else "NULL AS keyword_id"
+    normalized = "k.normalized_term" if "normalized_term" in cols else "NULL AS normalized_term"
     rows = con.execute(
-        """
-        SELECT k.keyword_id, k.url_id, k.term, k.normalized_term, u.url, u.title
+        f"""
+        SELECT {keyword_id}, k.url_id, k.term, {normalized}, u.url, u.title
         FROM keyword_search_terms k
         LEFT JOIN urls u ON u.id = k.url_id
         """

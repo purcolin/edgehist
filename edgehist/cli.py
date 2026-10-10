@@ -8,6 +8,7 @@ from typing import Optional
 import typer
 from rich import box
 from rich.console import Console
+from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from . import __version__
@@ -25,6 +26,7 @@ from .search import (
     stats as archive_stats,
 )
 from .timeconv import iso_utc_to_local_display
+from .web import serve as serve_web
 
 app = typer.Typer(help="Persist and search Microsoft Edge browsing history.")
 schedule_app = typer.Typer(help="Manage the Windows scheduled import task.")
@@ -51,9 +53,53 @@ def ingest(
     user_data_dir: Optional[Path] = typer.Option(None, "--user-data-dir", help="Edge User Data directory."),
     history_copy: Optional[Path] = typer.Option(None, "--history-copy", help="Read a specific copied History SQLite file."),
     profile_name: str = typer.Option("Manual", "--profile-name", help="Profile name for --history-copy imports."),
+    snapshot_timeout: float = typer.Option(60.0, "--snapshot-timeout", min=1.0, help="Seconds to wait for a locked Edge history snapshot before failing."),
+    no_progress: bool = typer.Option(False, "--no-progress", help="Disable the live import progress display."),
 ) -> None:
     """Import Edge history into the local archive."""
-    result = ingest_history(db_path=db, user_data_dir=user_data_dir, history_copy=history_copy, profile_name=profile_name)
+    progress_callback = None
+    if no_progress:
+        result = ingest_history(
+            db_path=db,
+            user_data_dir=user_data_dir,
+            history_copy=history_copy,
+            profile_name=profile_name,
+            snapshot_timeout=snapshot_timeout,
+        )
+    else:
+        task_ids: dict[tuple[str, str], int] = {}
+        with Progress(
+            TextColumn("[bold cyan]{task.fields[profile]}", justify="right"),
+            TextColumn("{task.fields[stage]}", justify="left"),
+            BarColumn(),
+            TaskProgressColumn(),
+            TimeElapsedColumn(),
+            console=console,
+        ) as live_progress:
+            def progress_callback(profile: str, stage: str, completed: int, total: int) -> None:
+                key = (profile, stage)
+                safe_total = max(total, 1)
+                safe_completed = safe_total if total == 0 else min(completed, safe_total)
+                task_id = task_ids.get(key)
+                if task_id is None:
+                    task_ids[key] = live_progress.add_task(
+                        "",
+                        total=safe_total,
+                        completed=safe_completed,
+                        profile=profile,
+                        stage=stage,
+                    )
+                    return
+                live_progress.update(task_id, total=safe_total, completed=safe_completed)
+
+            result = ingest_history(
+                db_path=db,
+                user_data_dir=user_data_dir,
+                history_copy=history_copy,
+                profile_name=profile_name,
+                snapshot_timeout=snapshot_timeout,
+                progress=progress_callback,
+            )
     if not result.profiles:
         console.print("[yellow]No Edge history profiles found.[/yellow]")
         raise typer.Exit(1)
@@ -78,6 +124,17 @@ def ingest(
     console.print(f"Database: {db or default_db_path()}")
     if any(item.error for item in result.profiles):
         raise typer.Exit(2)
+
+
+@app.command()
+def web(
+    db: Optional[Path] = typer.Option(None, "--db", help="Archive database path."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address; localhost is safest."),
+    port: int = typer.Option(8765, "--port", min=1, max=65535, help="HTTP port."),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Do not open the browser automatically."),
+) -> None:
+    """Open the local browser UI for viewing and searching the archive."""
+    serve_web(db_path=db, host=host, port=port, open_browser=not no_browser)
 
 
 @app.command("search")

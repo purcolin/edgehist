@@ -7,6 +7,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from edgehist.cli import app
+from edgehist.edge_reader import copied_history
 from edgehist.ingest import ingest_history
 from edgehist.search import download_records, search_records, stats
 from edgehist.timeconv import datetime_to_chromium_us
@@ -41,6 +42,34 @@ class IngestSearchCliTests(unittest.TestCase):
         self.assertEqual(download_records(db_path=self.db_path)[0].kind, "download")
         self.assertEqual(stats(db_path=self.db_path)["visits"], 2)
 
+    def test_ingest_reports_staged_progress(self):
+        events = []
+        ingest_history(
+            db_path=self.db_path,
+            history_copy=self.history,
+            profile_name="Default",
+            progress=lambda *event: events.append(event),
+        )
+
+        self.assertIn(("Default", "snapshot", 1, 1), events)
+        self.assertIn(("Default", "pages", 2, 2), events)
+        self.assertIn(("Default", "visits", 2, 2), events)
+        self.assertIn(("Default", "complete", 1, 1), events)
+
+    def test_snapshot_reports_page_progress(self):
+        events = []
+
+        with copied_history(
+            self.history,
+            progress=lambda status, completed, total: events.append((status, completed, total)),
+        ) as snapshot:
+            self.assertTrue(snapshot.exists())
+
+        self.assertTrue(events)
+        final_status, final_completed, final_total = events[-1]
+        self.assertEqual(final_completed, final_total)
+        self.assertIn(final_status, {0, 101})
+
     def test_cli_commands(self):
         runner = CliRunner()
         result = runner.invoke(
@@ -48,6 +77,7 @@ class IngestSearchCliTests(unittest.TestCase):
             ["ingest", "--db", str(self.db_path), "--history-copy", str(self.history), "--profile-name", "Default"],
         )
         self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("snapshot", result.output)
 
         result = runner.invoke(app, ["search", "Example", "--db", str(self.db_path)])
         self.assertEqual(result.exit_code, 0, result.output)

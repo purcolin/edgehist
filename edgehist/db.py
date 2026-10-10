@@ -26,6 +26,7 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     con.execute("PRAGMA journal_mode = WAL")
+    con.execute("PRAGMA busy_timeout = 10000")
     return con
 
 
@@ -71,7 +72,6 @@ def init_db(con: sqlite3.Connection) -> None:
             from_visit INTEGER,
             external_referrer_url TEXT,
             visit_duration INTEGER,
-            UNIQUE(profile, url, visit_time_raw, transition),
             FOREIGN KEY(page_id) REFERENCES pages(id) ON DELETE SET NULL
         );
 
@@ -85,7 +85,7 @@ def init_db(con: sqlite3.Connection) -> None:
             url TEXT,
             title TEXT,
             domain TEXT,
-            UNIQUE(profile, normalized_term, url),
+            source_key TEXT,
             FOREIGN KEY(page_id) REFERENCES pages(id) ON DELETE SET NULL
         );
 
@@ -142,6 +142,57 @@ def init_db(con: sqlite3.Connection) -> None:
         USING fts5(kind UNINDEXED, ref_id UNINDEXED, title, url, domain, extra, tokenize='unicode61')
         """
     )
+    # Lightweight, idempotent migrations for databases created by 0.1.x.
+    visit_sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='visits'").fetchone()[0] or ""
+    if "UNIQUE(profile, url, visit_time_raw, transition)" in visit_sql:
+        con.execute("ALTER TABLE visits RENAME TO visits_legacy")
+        con.execute("DROP INDEX IF EXISTS idx_visits_time")
+        con.execute("DROP INDEX IF EXISTS idx_visits_domain")
+        con.execute(
+            """
+            CREATE TABLE visits (
+                id INTEGER PRIMARY KEY, profile TEXT NOT NULL, edge_visit_id INTEGER, page_id INTEGER,
+                url TEXT NOT NULL, title TEXT, domain TEXT, visit_time_raw INTEGER NOT NULL,
+                visit_time_utc TEXT, transition INTEGER, from_visit INTEGER, external_referrer_url TEXT,
+                visit_duration INTEGER, FOREIGN KEY(page_id) REFERENCES pages(id) ON DELETE SET NULL
+            )
+            """
+        )
+        con.execute(
+            """INSERT INTO visits SELECT id, profile, edge_visit_id, page_id, url, title, domain,
+               visit_time_raw, visit_time_utc, transition, from_visit, external_referrer_url, visit_duration
+               FROM visits_legacy"""
+        )
+        con.execute("DROP TABLE visits_legacy")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_visits_time ON visits(visit_time_utc DESC)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_visits_domain ON visits(domain)")
+    columns = {row["name"] for row in con.execute("PRAGMA table_info(search_terms)")}
+    if "source_key" not in columns:
+        con.execute("ALTER TABLE search_terms RENAME TO search_terms_legacy")
+        con.execute(
+            """
+            CREATE TABLE search_terms (
+                id INTEGER PRIMARY KEY, profile TEXT NOT NULL, keyword_id INTEGER, page_id INTEGER,
+                term TEXT NOT NULL, normalized_term TEXT NOT NULL, url TEXT, title TEXT, domain TEXT,
+                source_key TEXT NOT NULL, FOREIGN KEY(page_id) REFERENCES pages(id) ON DELETE SET NULL
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO search_terms(id, profile, keyword_id, page_id, term, normalized_term, url, title, domain, source_key)
+            SELECT id, profile, keyword_id, page_id, term, normalized_term, url, title, domain,
+                   profile || '|' || COALESCE(keyword_id, '') || '|' || COALESCE(url, '') || '|' || term
+            FROM search_terms_legacy
+            """
+        )
+        con.execute("DROP TABLE search_terms_legacy")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_visits_edge_id ON visits(profile, edge_visit_id)"
+    )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_search_source_key ON search_terms(profile, source_key)"
+    )
     con.commit()
 
 
@@ -150,7 +201,7 @@ def upsert_profile(con: sqlite3.Connection, name: str, history_path: str | None 
         """
         INSERT INTO profiles(name, history_path)
         VALUES(?, ?)
-        ON CONFLICT(name) DO UPDATE SET history_path=excluded.history_path
+        ON CONFLICT(name) DO UPDATE SET history_path=COALESCE(excluded.history_path, profiles.history_path)
         """,
         (name, history_path),
     )
@@ -163,6 +214,12 @@ def upsert_page(con: sqlite3.Connection, profile: str, page: dict[str, Any]) -> 
     ).fetchone()
     if existing:
         page_id = int(existing["id"])
+        existing_row = con.execute("SELECT * FROM pages WHERE id=?", (page_id,)).fetchone()
+        incoming_last = page["last_visit_time_raw"]
+        existing_last = existing_row["last_visit_time_raw"] if existing_row else None
+        use_incoming_last = incoming_last is not None and (existing_last is None or incoming_last >= existing_last)
+        effective_title = page["title"] or (existing_row["title"] if existing_row else "")
+        effective_domain = page["domain"] or (existing_row["domain"] if existing_row else "")
         con.execute(
             """
             UPDATE pages
@@ -173,17 +230,17 @@ def upsert_page(con: sqlite3.Connection, profile: str, page: dict[str, Any]) -> 
             (
                 page["edge_url_id"],
                 page["url"],
-                page["title"],
-                page["domain"],
-                page["visit_count"],
-                page["typed_count"],
+                effective_title,
+                effective_domain,
+                max(page["visit_count"] or 0, existing_row["visit_count"] or 0) if existing_row else page["visit_count"],
+                max(page["typed_count"] or 0, existing_row["typed_count"] or 0) if existing_row else page["typed_count"],
                 page["hidden"],
-                page["last_visit_time_raw"],
-                page["last_visit_time_utc"],
+                page["last_visit_time_raw"] if use_incoming_last else existing_last,
+                page["last_visit_time_utc"] if use_incoming_last else (existing_row["last_visit_time_utc"] if existing_row else None),
                 page_id,
             ),
         )
-        _replace_fts(con, "history", page_id, page["title"], page["url"], page["domain"], "")
+        _replace_fts(con, "history", page_id, effective_title, page["url"], effective_domain, "")
         return page_id, False
     cur = con.execute(
         """
@@ -214,9 +271,16 @@ def upsert_page(con: sqlite3.Connection, profile: str, page: dict[str, Any]) -> 
 
 
 def insert_visit(con: sqlite3.Connection, profile: str, visit: dict[str, Any], page: dict[str, Any] | None, page_id: int | None) -> bool:
-    url = page["url"] if page else ""
+    url = page["url"] if page else visit.get("url", "")
     if not url or visit["visit_time_raw"] is None:
         return False
+    if visit["edge_visit_id"] is not None:
+        existing = con.execute(
+            "SELECT id FROM visits WHERE profile=? AND edge_visit_id=?",
+            (profile, visit["edge_visit_id"]),
+        ).fetchone()
+        if existing:
+            return False
     cur = con.execute(
         """
         INSERT OR IGNORE INTO visits(
@@ -230,8 +294,8 @@ def insert_visit(con: sqlite3.Connection, profile: str, visit: dict[str, Any], p
             visit["edge_visit_id"],
             page_id,
             url,
-            page["title"] if page else "",
-            page["domain"] if page else "",
+            page["title"] if page else visit.get("title", ""),
+            page["domain"] if page else visit.get("domain", ""),
             visit["visit_time_raw"],
             visit["visit_time_utc"],
             visit["transition"],
@@ -246,12 +310,22 @@ def insert_visit(con: sqlite3.Connection, profile: str, visit: dict[str, Any], p
 def insert_search_term(con: sqlite3.Connection, profile: str, term: dict[str, Any], page_id: int | None) -> bool:
     if not term["term"]:
         return False
+    source_key = "|".join(
+        str(value or "") for value in [term["keyword_id"], term["edge_url_id"], term["term"], term["normalized_term"]]
+    )
+    existing = con.execute(
+        "SELECT id FROM search_terms WHERE profile=? AND source_key=?",
+        (profile, source_key),
+    ).fetchone()
+    if existing:
+        _replace_fts(con, "search", int(existing["id"]), term["term"], term["url"], term["domain"], term["title"])
+        return False
     cur = con.execute(
         """
         INSERT OR IGNORE INTO search_terms(
-            profile, keyword_id, page_id, term, normalized_term, url, title, domain
+            profile, keyword_id, page_id, term, normalized_term, url, title, domain, source_key
         )
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             profile,
@@ -262,6 +336,7 @@ def insert_search_term(con: sqlite3.Connection, profile: str, term: dict[str, An
             term["url"],
             term["title"],
             term["domain"],
+            source_key,
         ),
     )
     if cur.rowcount > 0:
@@ -287,6 +362,30 @@ def insert_search_term(con: sqlite3.Connection, profile: str, term: dict[str, An
 def insert_download(con: sqlite3.Connection, profile: str, download: dict[str, Any]) -> bool:
     dedupe_key = download["guid"] or f"{download['target_path']}|{download['start_time_raw']}"
     if not dedupe_key.strip("|"):
+        return False
+    existing = con.execute(
+        "SELECT id FROM downloads WHERE profile=? AND dedupe_key=?",
+        (profile, dedupe_key),
+    ).fetchone()
+    if existing:
+        con.execute(
+            """
+            UPDATE downloads SET edge_download_id=?, guid=?, current_path=?, target_path=?, filename=?,
+                source_url=?, referrer=?, site_url=?, tab_url=?, tab_referrer_url=?, domain=?,
+                start_time_raw=?, start_time_utc=?, end_time_raw=?, end_time_utc=?, received_bytes=?,
+                total_bytes=?, state=?, danger_type=?, mime_type=?, original_mime_type=?
+            WHERE id=?
+            """,
+            (
+                download["edge_download_id"], download["guid"], download["current_path"], download["target_path"],
+                download["filename"], download["source_url"], download["referrer"], download["site_url"],
+                download["tab_url"], download["tab_referrer_url"], download["domain"], download["start_time_raw"],
+                download["start_time_utc"], download["end_time_raw"], download["end_time_utc"], download["received_bytes"],
+                download["total_bytes"], download["state"], download["danger_type"], download["mime_type"],
+                download["original_mime_type"], int(existing["id"]),
+            ),
+        )
+        _replace_fts(con, "download", int(existing["id"]), download["filename"], download["target_path"], download["domain"], download["source_url"])
         return False
     cur = con.execute(
         """
